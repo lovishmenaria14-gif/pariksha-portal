@@ -1,3 +1,4 @@
+import { admitCardView } from './views/admit-card.js';
 import { get, onAuthLost } from './api.js';
 import { mount, spinner } from './dom.js';
 import { store } from './store.js';
@@ -21,17 +22,19 @@ const app = document.getElementById('app');
 const routes = [
   { re: /^#\/login$/, view: loginView, public: true },
   { re: /^#\/dashboard$/, view: dashboardView, role: 'candidate' },
+  { re: /^#\/admit-card\/([\w-]+)$/, view: admitCardView, role: 'candidate' },
   { re: /^#\/calendar$/, view: calendarView, role: 'candidate' },
   { re: /^#\/analysis$/, view: analysisView, role: 'candidate' },
   { re: /^#\/profile$/, view: profileView, role: 'candidate' },
   { re: /^#\/notifications$/, view: notificationsView, role: 'candidate' },
   { re: /^#\/bookmarks$/, view: bookmarksView, role: 'candidate' },
   { re: /^#\/practice$/, view: practiceView, role: 'candidate' },
-  { re: /^#\/support$/, view: supportView, role: 'candidate' },
+  { re: /^#\/support(?:\/([\w-]+))?$/, view: supportView, role: 'candidate' },
   { re: /^#\/instructions\/([\w-]+)$/, view: instructionsView, role: 'candidate' },
   { re: /^#\/exam\/([\w-]+)$/, view: examView, role: 'candidate' },
   { re: /^#\/result\/([\w-]+)$/, view: resultView, role: 'candidate' },
   { re: /^#\/admin(?:\/(\w+))?$/, view: adminView, role: 'admin' },
+
 ];
 
 

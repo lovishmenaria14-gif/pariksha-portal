@@ -1,5 +1,5 @@
-import { h, mount, rich, spinner, toast } from '../dom.js';
-import { get, post } from '../api.js';
+import { h, mount, rich, spinner, toast,svg } from '../dom.js';
+import { get, post, put, del } from '../api.js';
 import { appHeader } from './shell.js';
 
 const LEVELS = ['easy', 'medium', 'hard'];
@@ -54,7 +54,63 @@ export async function practiceView({ root, user }) {
   let generation = 0;
   let correctCount = 0;
   let answeredCount = 0;
+  
+  function bookmarkIcon() {
+    return svg('svg', {
+      width: '20',
+      height: '20',
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true'
+    }, svg('path', { d: 'M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z' }));
+  }
 
+  const bookmarkedIds = new Set();
+
+  async function loadExistingBookmarks() {
+    try {
+      const data = await get('/bookmarks');
+      (data.bookmarks || []).forEach((b) => bookmarkedIds.add(String(b.questionId)));
+    } catch {
+      // Non-blocking if offline or failed
+    }
+  }
+
+  function isBookmarked(questionId) {
+    return bookmarkedIds.has(String(questionId));
+  }
+
+  async function toggleBookmark(question, button) {
+    if (!question) return;
+    const qid = String(question.id);
+    const currentlyActive = isBookmarked(qid);
+    button.disabled = true;
+
+    try {
+      if (currentlyActive) {
+        await del(`/practice/bookmarks/${qid}`);
+        bookmarkedIds.delete(qid);
+        toast('Bookmark removed.');
+      } else {
+        await put(`/practice/bookmarks/${qid}`);
+        bookmarkedIds.add(qid);
+        toast('Question saved to bookmarks.');
+      }
+
+      const active = isBookmarked(qid);
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+      button.title = active ? 'Remove bookmark' : 'Bookmark this question';
+    } catch (error) {
+      toast(error.message || 'Could not update bookmark.', 'error');
+    } finally {
+      button.disabled = false;
+    }
+  }
   function showEmpty(message) {
     questionCard.replaceChildren(
       h('div', { class: 'practice-empty' },
@@ -81,6 +137,24 @@ export async function practiceView({ root, user }) {
     const questionGeneration = generation;
     let checking = false;
 
+        // Create bookmark button with inline SVG
+    const active = isBookmarked(current.id);
+    const bookmarkButton = h(
+      'button',
+      {
+        class: `practice-bookmark-btn ${active ? 'active' : ''}`,
+        type: 'button',
+        title: active ? 'Remove bookmark' : 'Bookmark this question',
+        'aria-label': 'Bookmark this question',
+        'aria-pressed': String(active)
+      },
+      bookmarkIcon()
+    );
+
+    bookmarkButton.addEventListener('click', () => {
+      toggleBookmark(current, bookmarkButton);
+    });
+    
     const checkButton = h('button', { class: 'btn btn-primary', type: 'button', disabled: true });
     const nextButton = h('button', { class: 'btn btn-ghost', type: 'button' }, 'Skip question');
     const feedback = h('div', { class: 'practice-feedback', hidden: true, role: 'status' });
@@ -183,7 +257,9 @@ export async function practiceView({ root, user }) {
       h('div', { class: 'practice-question-top' },
         h('span', { class: 'chip' }, current.subject),
         h('span', { class: `practice-difficulty ${current.difficulty}` }, current.difficulty),
-        h('span', { class: 'muted small' }, TYPE_LABEL[current.type])),
+        h('span', { class: 'muted small' }, TYPE_LABEL[current.type]),
+        bookmarkButton
+      ),
       h('h2', { class: 'practice-question-text' }, rich(current.text)),
       current.type === 'NUMERICAL'
         ? h('div', { class: 'practice-answer-area' }, inputControls)
@@ -242,5 +318,6 @@ export async function practiceView({ root, user }) {
         h('p', { class: 'muted small' }, 'Your practice is untimed. When you reach the end, questions shuffle and start again.'))));
 
   mount(root, appHeader(user), content);
+  await loadExistingBookmarks();
   await loadQuestions();
 }

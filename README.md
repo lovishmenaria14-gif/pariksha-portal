@@ -14,7 +14,6 @@ The platform aims to provide a smooth, secure, and efficient digital examination
 - Secure user authentication.
 - Browse and access available examinations.
 - Attempt online mock tests.
-- Real-time examination timer.
 - Support for MCQ and numerical-based questions.
 - Automatic evaluation and score calculation.
 - Configurable marking schemes (positive and negative marking).
@@ -210,8 +209,9 @@ Contributions are welcome!
 
 If you want to improve Pariksha:
 
-1. Fork the repository.
-2. Create a new branch.
+1. If you have write access, create a branch directly
+   in this repository. Otherwise, fork the repository.
+2. Create a new branch for your changes.
 
 ```bash
 git checkout -b feature/your-feature
@@ -242,7 +242,7 @@ The objective of Pariksha is to make online examinations more accessible, organi
 
 ## 📜 License
 
-This project is open-source. You may use, modify, and distribute it in accordance with the terms of the license included in this repository.
+This project is open-source. You may use, modify, and distribute it.
 
 ---
 

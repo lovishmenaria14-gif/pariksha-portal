@@ -86,7 +86,8 @@ export async function examView({ root, params }) {
   const lowAt = Math.min(10 * 60000, total * 0.2);
   const criticalAt = Math.min(60000, total * 0.1);
 
-  // ------------------------------------------------------------ autosave queue
+    // ------------------------------------------------------------ autosave queue with localStorage backup
+  const STORAGE_KEY = `pariksha_backup_${attemptId}`;
   const pending = new Map();
   let inFlight = false;
   let flushTimer = null;
@@ -94,8 +95,13 @@ export async function examView({ root, params }) {
   let failures = 0;
   let saveState = 'saved';
 
-  const saveLabel = { saved: 'All answers saved', saving: 'Saving', offline: 'Offline. Retrying, your answers are kept on this page.' };
+  const saveLabel = {
+    saved: 'All answers saved',
+    saving: 'Saving…',
+    offline: 'Offline. Retrying, answers kept locally',
+  };
   const saveEl = h('span', { class: 'save-state', dataset: { state: 'saved' }, role: 'status' }, saveLabel.saved);
+
   function setSaveState(s) {
     if (s === saveState) return;
     saveState = s;
@@ -103,11 +109,46 @@ export async function examView({ root, params }) {
     saveEl.textContent = saveLabel[s];
   }
 
+  // Backup answers and pending queue into localStorage
+  function persistLocalBackup() {
+    try {
+      const backup = {
+        responses,
+        pending: [...pending.entries()],
+        savedAt: Date.now(),
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(backup));
+    } catch {
+      /* In case quota is exceeded or incognito blocks storage */
+    }
+  }
+
+  // Restore any answers from localStorage that weren't synced before refresh/disconnect
+  function restoreLocalBackup() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const backup = JSON.parse(raw);
+      if (backup.pending && Array.isArray(backup.pending)) {
+        for (const [qid, patch] of backup.pending) {
+          const p = pending.get(qid) || { t: 0 };
+          for (const k of ['a', 'm', 'v']) if (k in patch) p[k] = patch[k];
+          if (patch.t) p.t += patch.t;
+          pending.set(qid, p);
+        }
+      }
+    } catch {
+      /* Ignore parse errors */
+    }
+  }
+
   function queue(qid, patch) {
     const p = pending.get(qid) || { t: 0 };
     for (const k of ['a', 'm', 'v']) if (k in patch) p[k] = patch[k];
     if (patch.t) p.t += patch.t;
     pending.set(qid, p);
+
+    persistLocalBackup();
     setSaveState('saving');
     clearTimeout(flushTimer);
     flushTimer = setTimeout(flush, 150);
@@ -122,10 +163,15 @@ export async function examView({ root, params }) {
 
   async function flush() {
     if (inFlight || !alive) return;
-    if (!pending.size) return setSaveState('saved');
+    if (!pending.size) {
+      persistLocalBackup();
+      return setSaveState('saved');
+    }
+
     inFlight = true;
     const batch = [...pending.entries()];
     pending.clear();
+
     for (let i = 0; i < batch.length; i++) {
       const [qid, p] = batch[i];
       const body = {};
@@ -133,6 +179,7 @@ export async function examView({ root, params }) {
       if ('m' in p) body.m = p.m;
       if (p.v) body.v = true;
       if (p.t) body.t = p.t;
+
       try {
         const r = await put(`/attempts/${attemptId}/responses/${qid}`, body);
         syncClock(r.remainingMs);
@@ -142,24 +189,33 @@ export async function examView({ root, params }) {
           inFlight = false;
           return timeIsOver();
         }
-        if (e.status === 400 || e.status === 404) continue; // rejected for good, do not retry
+        if (e.status === 400 || e.status === 404) continue;
         if (e.status === 401) {
           inFlight = false;
-          return; // the app returns to the sign-in screen
+          return;
         }
+
+        // Re-queue remaining items if offline/network dropped
         for (const [q2, p2] of batch.slice(i)) mergeBack(q2, p2);
         failures++;
         inFlight = false;
         setSaveState('offline');
+        persistLocalBackup();
+
         clearTimeout(retryTimer);
         retryTimer = setTimeout(flush, Math.min(10000, 2000 * failures));
         return;
       }
     }
+
     inFlight = false;
+    persistLocalBackup();
     if (pending.size) flush();
     else setSaveState('saved');
   }
+
+  // Check and replay any uncommitted answers on load
+  restoreLocalBackup();
 
   async function flushAll(limitMs = 6000) {
     const until = Date.now() + limitMs;
@@ -530,73 +586,191 @@ export async function examView({ root, params }) {
   };
   cleanups.push(() => (window.onbeforeunload = null));
 
-  // ------------------------------------------------------------ submit
+    // ------------------------------------------------------------ review-before-submit step
   function openSubmit() {
     leaveQuestion();
     flush();
-    const rows = paper.sections.map((s) => {
-      const c = countsFor(s);
-      return h('tr', null, h('td', null, s.name), h('td', null, c.answered + c.answeredmarked), h('td', null, c.unanswered), h('td', null, c.marked), h('td', null, c.notvisited));
+
+    const totalQuestions = flat.length;
+    let answeredCount = 0;
+    let unansweredCount = 0;
+    let markedCount = 0;
+
+    const unansweredQuestions = [];
+    const markedQuestions = [];
+
+    flat.forEach(({ q }, idx) => {
+      const st = statusOf(q);
+      if (st === 'answered' || st === 'answeredmarked') answeredCount++;
+      if (st === 'unanswered' || st === 'notvisited') {
+        unansweredCount++;
+        unansweredQuestions.push({ q, idx });
+      }
+      if (st === 'marked' || st === 'answeredmarked') {
+        markedCount++;
+        markedQuestions.push({ q, idx });
+      }
     });
-    const unanswered = flat.filter(({ q }) => !present(q, resp(q.id))).length;
-    const sub = h('button', { class: 'btn btn-primary', type: 'button', autofocus: true, onclick: async () => {
-      sub.disabled = true;
-      sub.textContent = 'Submitting';
+
+    // Section breakdown rows
+    const sectionRows = paper.sections.map((s) => {
+      const c = countsFor(s);
+      const sectionUnanswered = c.unanswered + c.notvisited;
+      return h('tr', null,
+        h('td', null, h('strong', null, s.name)),
+        h('td', { style: { color: 'var(--ok)' } }, c.answered + c.answeredmarked),
+        h('td', { style: sectionUnanswered > 0 ? { color: 'var(--danger)', fontWeight: 'bold' } : {} }, sectionUnanswered),
+        h('td', { style: { color: 'var(--st-m-fg)' } }, c.marked),
+        h('td', null, s.questions.length)
+      );
+    });
+
+    // Summary stat cards
+    const statBox = h('div', { class: 'review-stats-grid' },
+      h('div', { class: 'review-stat-pill pill-total' },
+        h('span', { class: 'stat-num' }, String(totalQuestions)),
+        h('span', { class: 'stat-lbl' }, 'Total Questions')
+      ),
+      h('div', { class: 'review-stat-pill pill-answered' },
+        h('span', { class: 'stat-num' }, String(answeredCount)),
+        h('span', { class: 'stat-lbl' }, 'Answered')
+      ),
+      h('div', { class: 'review-stat-pill pill-unanswered' },
+        h('span', { class: 'stat-num' }, String(unansweredCount)),
+        h('span', { class: 'stat-lbl' }, 'Not Answered')
+      ),
+      h('div', { class: 'review-stat-pill pill-marked' },
+        h('span', { class: 'stat-num' }, String(markedCount)),
+        h('span', { class: 'stat-lbl' }, 'Marked for Review')
+      )
+    );
+
+    // Interactive jump-to chips for unanswered questions
+    const jumpList = unansweredQuestions.length
+      ? h('div', { class: 'unanswered-jump-block' },
+          h('strong', null, 'Unanswered questions (click any question to jump and answer):'),
+          h('div', { class: 'jump-chips' },
+            ...unansweredQuestions.slice(0, 30).map(({ q, idx }) =>
+              h('button', {
+                class: 'btn-chip-jump',
+                type: 'button',
+                title: `Jump to Question ${q.no}`,
+                onclick: () => {
+                  m.close('jump');
+                  goTo(idx);
+                },
+              }, `Q${q.no}`)
+            ),
+            unansweredQuestions.length > 30 ? h('span', { class: 'muted small' }, `+${unansweredQuestions.length - 30} more`) : null
+          )
+        )
+      : h('p', { class: 'text-ok small', style: { color: 'var(--ok)', fontWeight: '600' } }, '✓ All questions have been answered.');
+
+    // Confirmation Checkbox (Submit button disabled until checked)
+    const confirmCheck = h('input', { type: 'checkbox', id: 'confirm-submission' });
+    const subBtn = h('button', { class: 'btn btn-primary', type: 'button', disabled: true }, 'Confirm & Submit Exam');
+
+    confirmCheck.addEventListener('change', () => {
+      subBtn.disabled = !confirmCheck.checked;
+    });
+
+    subBtn.addEventListener('click', async () => {
+      subBtn.disabled = true;
+      subBtn.textContent = 'Submitting…';
       const ok = await submitFinal();
       if (!ok) {
-        sub.disabled = false;
-        sub.textContent = 'Submit exam';
-      } else m.close('done');
-    } }, 'Submit exam');
+        subBtn.disabled = false;
+        subBtn.textContent = 'Confirm & Submit Exam';
+      } else {
+        m.close('done');
+      }
+    });
+
     const m = modal({
-      title: 'Submit your exam?',
+      title: 'Review your exam before submitting',
       wide: true,
-      body: h(
-        'div',
-        { style: { display: 'grid', gap: '14px' } },
-        h('p', { class: 'muted' }, unanswered ? `${unanswered} question${unanswered === 1 ? ' has' : 's have'} no answer. You cannot return to the paper after you submit.` : 'Every question has an answer. You cannot return to the paper after you submit.'),
-        h('div', { class: 'table-wrap' }, h('table', { class: 'table summary' }, h('thead', null, h('tr', null, h('th', null, 'Section'), h('th', null, 'Answered'), h('th', null, 'Not answered'), h('th', null, 'Marked only'), h('th', null, 'Not visited'))), h('tbody', null, rows))),
+      body: h('div', { class: 'review-modal-body' },
+        statBox,
+        h('div', { class: 'table-wrap' },
+          h('table', { class: 'table summary' },
+            h('thead', null,
+              h('tr', null,
+                h('th', null, 'Section'),
+                h('th', null, 'Answered'),
+                h('th', null, 'Unanswered'),
+                h('th', null, 'Marked'),
+                h('th', null, 'Total')
+              )
+            ),
+            h('tbody', null, sectionRows)
+          )
+        ),
+        jumpList,
+        h('div', { class: 'confirm-box' },
+          confirmCheck,
+          h('label', { for: 'confirm-submission' }, 'I have reviewed my answers and confirm that I want to finish and submit this examination.')
+        )
       ),
-      actions: [h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => m.close('back') }, 'Back to exam'), sub],
+      actions: [
+        h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => m.close('back') }, 'Return to exam'),
+        subBtn,
+      ],
     });
   }
 
+    // --- Predictable & Authoritative Submission Handling ---
   async function submitFinal() {
+    if (finishing) return true;
     finishing = true;
     await flushAll();
+
     try {
-      await post(`/attempts/${attemptId}/submit`);
+      const res = await post(`/attempts/${attemptId}/submit`);
+      localStorage.removeItem(STORAGE_KEY);
+      leaveToResult();
+      return true;
     } catch (e) {
-      if (e.status !== 409) {
-        finishing = false;
-        toast(e.message, 'error');
-        return false;
+      // 409 means it was already submitted on the server; treat as success
+      if (e.status === 409 || e.code === 'time_over') {
+        localStorage.removeItem(STORAGE_KEY);
+        leaveToResult();
+        return true;
       }
+
+      // Genuine network failure: allow retrying
+      finishing = false;
+      toast(e.message || 'Submission failed. Please try again.', 'error');
+      return false;
     }
-    leaveToResult();
-    return true;
   }
 
   function leaveToResult() {
     finishing = true;
+    alive = false;
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
     navigate(`#/result/${attemptId}`);
   }
 
+  let timeOverHandled = false;
   async function timeIsOver() {
-    if (finishing && !alive) return;
+    if (timeOverHandled) return;
+    timeOverHandled = true;
     finishing = true;
     hideGate();
-    toast('Time is up. Your paper has been submitted.', 'warn', 6000);
-    for (let i = 0; i < 4; i++) {
+    toast('Time has expired. Your exam has been submitted.', 'warn', 6000);
+
+    // Attempt submission with fast retries
+    for (let i = 0; i < 3; i++) {
       try {
         await post(`/attempts/${attemptId}/submit`);
         break;
       } catch (e) {
         if (e.status === 409 || e.status === 404) break;
-        await sleep(1500);
+        await sleep(1000);
       }
     }
+
+    localStorage.removeItem(STORAGE_KEY);
     leaveToResult();
   }
 
@@ -624,41 +798,99 @@ export async function examView({ root, params }) {
   }
   every(tick, 250);
 
+  // Authoritative heartbeat clock sync (every 15 seconds)
   every(async () => {
     if (finishing) return;
     try {
-      const r = await post(`/attempts/${attemptId}/heartbeat`, { currentQuestionId: flat[pos]?.q?.id || null });
-      if (r.status === 'submitted') return leaveToResult();
+      const r = await post(`/attempts/${attemptId}/heartbeat`, {
+        currentQuestionId: flat[pos]?.q?.id || null
+      });
+
+      if (r.status === 'submitted' || r.remainingMs <= 0) {
+        return timeIsOver();
+      }
+
+      // Sync the countdown clock to the server's remaining time
       syncClock(r.remainingMs);
     } catch {
-      /* offline: the local clock keeps running and the queue retries on its own */
+      /* If offline, the monotonic performance.now() clock keeps running locally */
     }
   }, 15000);
 
+   // --- Touch Swipe Navigation (Mobile & Tablet) ---
+  let touchStartX = 0;
+  let touchStartY = 0;
+
+  on(qPanel, 'touchstart', (e) => {
+    if (e.touches && e.touches[0]) {
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+    }
+  }, { passive: true });
+
+  on(qPanel, 'touchend', (e) => {
+    if (!e.changedTouches || !e.changedTouches[0]) return;
+    const diffX = e.changedTouches[0].clientX - touchStartX;
+    const diffY = e.changedTouches[0].clientY - touchStartY;
+
+    // Detect horizontal swipe (at least 50px horizontal, ignoring vertical scroll)
+    if (Math.abs(diffX) > 50 && Math.abs(diffX) > Math.abs(diffY) * 1.5) {
+      if (diffX < 0) {
+        // Swiped Left -> Next question
+        if (pos < flat.length - 1) goTo(pos + 1);
+      } else {
+        // Swiped Right -> Previous question
+        if (pos > 0) goTo(pos - 1);
+      }
+    }
+  }, { passive: true });
+
+  // --- Comprehensive Keyboard Shortcuts ---
   on(document, 'keydown', (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey || finishing || gateEl || document.querySelector('.scrim')) return;
     const t = e.target;
     if ((t.tagName === 'INPUT' && t.type === 'text') || t.tagName === 'TEXTAREA') return;
+
     const { q } = flat[pos];
     const k = e.key.toLowerCase();
-    const n = '123456'.indexOf(k);
-    if (q.options && n >= 0 && n < q.options.length) {
+
+    // Support both Numbers (1, 2, 3, 4) AND Letters (A, B, C, D) to pick options
+    const numIdx = '123456'.indexOf(k);
+    const letterIdx = 'abcdef'.indexOf(k);
+    const optIdx = numIdx >= 0 ? numIdx : letterIdx;
+
+    if (q.options && optIdx >= 0 && optIdx < q.options.length) {
       e.preventDefault();
-      const id = q.options[n].id;
+      const id = q.options[optIdx].id;
       const r = resp(q.id);
       if (q.type === 'MSQ') {
         const set = new Set(r.a || []);
         set.has(id) ? set.delete(id) : set.add(id);
         setAnswer(q, set.size ? [...set].sort() : null);
-      } else setAnswer(q, id);
+      } else {
+        setAnswer(q, id);
+      }
       renderQuestion();
-    } else if (k === 'n') saveAndNext();
-    else if (k === 'm') markAndNext();
-    else if (k === 'x') clearResponse();
-    else if (e.key === 'ArrowRight') goTo(pos + 1);
-    else if (e.key === 'ArrowLeft') goTo(pos - 1);
+    } else if (k === 'n' || k === 's' || (e.key === 'Enter' && q.type !== 'NUMERICAL')) {
+      e.preventDefault();
+      saveAndNext();
+    } else if (k === 'm') {
+      e.preventDefault();
+      markAndNext();
+    } else if (k === 'x' || k === 'c') {
+      e.preventDefault();
+      clearResponse();
+    } else if (k === 'b') {
+      e.preventDefault();
+      toggleBookmark();
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      goTo(pos + 1);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp' || k === 'p') {
+      e.preventDefault();
+      goTo(pos - 1);
+    }
   });
-
   // ------------------------------------------------------------ go
   updateWarn();
   enter();
