@@ -242,7 +242,7 @@ The objective of Pariksha is to make online examinations more accessible, organi
 
 ## 📜 License
 
-This project is open-source. You may use, modify, and distribute it in accordance with the terms of the license included in this repository.
+This project is open-source. You may use, modify, and distribute it.
 
 ---
 
